@@ -1,18 +1,30 @@
+
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <FS.h>
+#include <SPIFFS.h>
 
+// ---------- WIFI ----------
 #define WIFI_SSID       "Aa"
 #define WIFI_PASSWORD   "pallu1600"
 
-#define AWS_IOT_ENDPOINT "aoc9g7r2xgtxe-ats.iot.us-east-1.amazonaws.com"  // <-- your endpoint
+// ---------- AWS ----------
+#define AWS_IOT_ENDPOINT "aoc9g7r2xgtxe-ats.iot.us-east-1.amazonaws.com"
 #define AWS_PORT 8883
+#define PROVISIONING_TEMPLATE "GasMonitorTemplate"
+#define CLAIM_CLIENT_ID "teez-claim"
 
-#define PROVISIONING_TEMPLATE "GasMonitorTemplate"   // template you created
-#define CLIENT_ID "teez-claim"                      // temporary client ID
+// ---------- FILE PATHS ----------
+#define DEVICE_CERT_PATH "/deviceCert.pem"
+#define DEVICE_KEY_PATH  "/deviceKey.pem"
+#define THING_NAME_PATH  "/thingName.txt"
 
-// Certificates (uploaded in data/ and embedded via SPIFFS or LittleFS)
+// ---------- MQ6 ----------
+#define MQ6_PIN 34   // ADC1 channel pin
+
+// ---------- ROOT + CLAIM CERTS ----------
 const char *root_ca PROGMEM = R"EOF(
 -----BEGIN CERTIFICATE-----
 MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
@@ -57,7 +69,6 @@ otlw0susvN9b+a4XWJqcbfumxrlRT4jqOJa4yY0nxxonP4EQOQgka7GmtaFSUHGl
 Z7Oa2Eprnsblvyg/yrkDRU60dZ+1tDxRkjnLRZcRw/44XRuIzFerweQF4cyud6/g
 fI2l3d2vYWn9p0W7Ho8e0ILDHZ0hWbEUL2lEKEINO/WgwataYLE+IsKTPNYw
 -----END CERTIFICATE-----
-
 )KEY";
 
 const char *claim_key PROGMEM = R"KEY(
@@ -88,39 +99,100 @@ YN3rsQ6dKM4envW/xsF7lljlM7zrI+t7Kzr86pU5Vv9gT2v866Zkp1eUbe2xIzmc
 qeEoCaSh+72pzXv94vYAAsHcmhxdQgKdgM9kr32UK6E6nyu4uK6bGaYLjxKL1N33
 GJnCKNjWCB103ucYRwcCSoppF+VSVp9JQ8acNhZqKHQ3dt8MThmQ
 -----END RSA PRIVATE KEY-----
-
 )KEY";
 
+// ---------- GLOBALS ----------
 WiFiClientSecure net;
 PubSubClient client(net);
 
-void messageHandler(char* topic, byte* payload, unsigned int length) {
-  Serial.print("Message arrived [");
-  Serial.print(topic);
-  Serial.print("] ");
+String newCert, newKey, thingName;
+bool provisioned = false;
+unsigned long lastPublish = 0;
 
-  String msg;
-  for (unsigned int i = 0; i < length; i++) {
-    msg += (char)payload[i];
+// ---------- HELPERS ----------
+void saveFile(const char *path, const String &data) {
+  File f = SPIFFS.open(path, FILE_WRITE);
+  if (!f) {
+    Serial.printf("❌ Failed to open %s for writing\n", path);
+    return;
   }
-  Serial.println(msg);
+  f.print(data);
+  f.close();
+  Serial.printf("✅ Saved %s\n", path);
+}
 
-  // Parse provisioning response
-  StaticJsonDocument<4096> doc;
-  DeserializationError error = deserializeJson(doc, msg);
-  if (!error) {
-    if (doc["certificatePem"]) {
-      Serial.println("✅ New Device Certificate:");
-      Serial.println(doc["certificatePem"].as<String>());
-    }
-    if (doc["privateKey"]) {
-      Serial.println("✅ New Private Key:");
-      Serial.println(doc["privateKey"].as<String>());
-    }
+String readFile(const char *path) {
+  File f = SPIFFS.open(path);
+  if (!f) return "";
+  String content = f.readString();
+  f.close();
+  return content;
+}
+
+// ---------- SENSOR ----------
+float readMQ6() {
+  int raw = analogRead(MQ6_PIN);
+  float voltage = (raw / 4095.0) * 3.3;  // ESP32 ADC is 12-bit, 0–4095
+  float ppm = voltage * 1000;            // rough scaling (needs calibration)
+  return ppm;
+}
+
+void publishGasData() {
+  float ppm = readMQ6();
+
+  StaticJsonDocument<256> doc;
+  doc["thingName"] = thingName;
+  doc["gas_ppm"] = ppm;
+
+  char payload[256];
+  serializeJson(doc, payload);
+
+  if (client.connected()) {
+    client.publish("gasmonitor/data", payload);
+    Serial.printf("📤 Published: %s\n", payload);
   }
 }
 
-void connectAWS() {
+// ---------- MESSAGE HANDLER ----------
+void messageHandler(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  Serial.printf("\n📩 Message [%s]: %s\n", topic, msg.c_str());
+
+  StaticJsonDocument<8192> doc;
+  if (deserializeJson(doc, msg)) return;
+
+  // Step 1: Cert creation
+  if (String(topic) == "$aws/certificates/create/json/accepted") {
+    newCert = doc["certificatePem"].as<String>();
+    newKey  = doc["privateKey"].as<String>();
+    String token = doc["certificateOwnershipToken"].as<String>();
+
+    Serial.println("✅ Got new cert + key from AWS");
+
+    String reqTopic = "$aws/provisioning-templates/" + String(PROVISIONING_TEMPLATE) + "/provision/json";
+    String payload = "{\"certificateOwnershipToken\":\"" + token + "\",\"parameters\":{\"SerialNumber\":\"Teez-" + String((uint32_t)ESP.getEfuseMac()) + "\"}}";
+    client.publish(reqTopic.c_str(), payload.c_str());
+    Serial.println("📤 Sent provisioning request");
+  }
+
+  // Step 2: Provisioning response
+  if (String(topic).endsWith("/provision/json/accepted")) {
+    thingName = doc["thingName"].as<String>();
+    Serial.printf("🎉 Provisioning succeeded! ThingName=%s\n", thingName.c_str());
+
+    // Save identity for future boots
+    saveFile(DEVICE_CERT_PATH, newCert);
+    saveFile(DEVICE_KEY_PATH, newKey);
+    saveFile(THING_NAME_PATH, thingName);
+
+    Serial.println("👉 Please reboot device to use permanent cert.");
+    provisioned = true;
+  }
+}
+
+// ---------- AWS CONNECT (CLAIM) ----------
+void connectAWSWithClaim() {
   net.setCACert(root_ca);
   net.setCertificate(claim_cert);
   net.setPrivateKey(claim_key);
@@ -128,10 +200,9 @@ void connectAWS() {
   client.setServer(AWS_IOT_ENDPOINT, AWS_PORT);
   client.setCallback(messageHandler);
 
-  Serial.print("Connecting to AWS IoT...");
-
   while (!client.connected()) {
-    if (client.connect(CLIENT_ID)) {
+    Serial.print("🔌 Connecting with claim cert...");
+    if (client.connect(CLAIM_CLIENT_ID)) {
       Serial.println("connected!");
     } else {
       Serial.print(".");
@@ -139,21 +210,59 @@ void connectAWS() {
     }
   }
 
-  // Subscribe to provisioning response topic
+  client.subscribe("$aws/certificates/create/json/accepted");
+  client.subscribe("$aws/certificates/create/json/rejected");
+
   String respTopic = "$aws/provisioning-templates/" + String(PROVISIONING_TEMPLATE) + "/provision/json/accepted";
   client.subscribe(respTopic.c_str());
+  client.subscribe((respTopic.substring(0, respTopic.length()-8) + "rejected").c_str());
 
-  // Publish provisioning request
-  String reqTopic = "$aws/provisioning-templates/" + String(PROVISIONING_TEMPLATE) + "/provision/json";
-  String payload = "{\"parameters\":{\"SerialNumber\":\"Teez-" + String((uint32_t)ESP.getEfuseMac()) + "\"}}";
-
-  client.publish(reqTopic.c_str(), payload.c_str());
-  Serial.println("Provisioning request sent!");
+  client.publish("$aws/certificates/create/json", "{}");
+  Serial.println("📤 Requested new certificate...");
 }
 
+// ---------- AWS CONNECT (PERMANENT) ----------
+void connectAWSWithPermanent() {
+  String deviceCert = readFile(DEVICE_CERT_PATH);
+  String deviceKey  = readFile(DEVICE_KEY_PATH);
+  thingName         = readFile(THING_NAME_PATH);
+
+  if (deviceCert == "" || deviceKey == "" || thingName == "") {
+    Serial.println("⚠️ No permanent cert found, fallback to claim.");
+    connectAWSWithClaim();
+    return;
+  }
+
+  net.setCACert(root_ca);
+  net.setCertificate(deviceCert.c_str());
+  net.setPrivateKey(deviceKey.c_str());
+
+  client.setServer(AWS_IOT_ENDPOINT, AWS_PORT);
+  client.setCallback(messageHandler);
+
+  while (!client.connected()) {
+    Serial.printf("🔌 Connecting as %s ...", thingName.c_str());
+    if (client.connect(thingName.c_str())) {
+      Serial.println("connected!");
+      client.publish("gasmonitor/hello", "Hello from permanent identity!");
+    } else {
+      Serial.print(".");
+      delay(1000);
+    }
+  }
+}
+
+// ---------- SETUP ----------
 void setup() {
   Serial.begin(115200);
   delay(2000);
+
+  if (!SPIFFS.begin(true)) {
+    Serial.println("❌ SPIFFS mount failed!");
+    return;
+  }
+
+  pinMode(MQ6_PIN, INPUT);
 
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.println("Connecting to WiFi...");
@@ -161,11 +270,19 @@ void setup() {
     delay(500);
     Serial.print(".");
   }
-  Serial.println("WiFi connected!");
+  Serial.println(" connected!");
 
-  connectAWS();
+  // Try permanent first
+  connectAWSWithPermanent();
 }
 
+// ---------- LOOP ----------
 void loop() {
   client.loop();
+
+  // Publish every 5 seconds
+  if (millis() - lastPublish > 20000 && client.connected() && thingName.length() > 0) {
+    publishGasData();
+    lastPublish = millis();
+  }
 }
