@@ -252,6 +252,20 @@ void connectAWSWithPermanent() {
   }
 }
 
+// ---------- AWS TASK ----------
+void awsTask(void *param) {
+  while (true) {
+    client.loop();
+
+    if (millis() - lastPublish > 20000 && client.connected() && thingName.length() > 0) {
+      publishGasData();
+      lastPublish = millis();
+    }
+
+    vTaskDelay(10 / portTICK_PERIOD_MS); // small yield
+  }
+}
+
 // ---------- SETUP ----------
 void setup() {
   Serial.begin(115200);
@@ -274,15 +288,20 @@ void setup() {
 
   // Try permanent first
   connectAWSWithPermanent();
+
+  // Create AWS task (instead of loop work)
+  xTaskCreatePinnedToCore(
+    awsTask,
+    "awsTask",
+    8192,
+    NULL,
+    1,
+    NULL,
+    1
+  );
 }
 
 // ---------- LOOP ----------
 void loop() {
-  client.loop();
-
-  // Publish every 5 seconds
-  if (millis() - lastPublish > 20000 && client.connected() && thingName.length() > 0) {
-    publishGasData();
-    lastPublish = millis();
-  }
+  // left empty
 }
